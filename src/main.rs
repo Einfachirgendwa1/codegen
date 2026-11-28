@@ -1,6 +1,7 @@
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
+use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
@@ -8,7 +9,7 @@ use inkwell::types::{BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
 };
-use inkwell::{IntPredicate, OptimizationLevel};
+use inkwell::{AddressSpace, IntPredicate, OptimizationLevel};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -57,23 +58,22 @@ enum Statement {
     },
 }
 
-impl Expression {
-    fn evaluate<'a>(
-        &'a self,
-        context: &'a Context,
-        builder: &'a Builder,
-        func: Option<&'a FunctionValue>,
-        function_tracker: &'a HashMap<String, FunctionValue<'a>>,
-    ) -> Option<BasicValueEnum<'a>> {
-        match self {
-            Expression::Int(expr) => expr
-                .evaluate(context, builder, func, function_tracker)
-                .map(BasicValueEnum::from),
+struct ExpressionContext<'a, 'b> {
+    context: &'a Context,
+    module: &'b Module<'a>,
+    builder: &'b Builder<'a>,
+    func: Option<FunctionValue<'a>>,
+    function_tracker: &'b HashMap<String, FunctionValue<'a>>,
+}
 
-            Expression::Pointer(expr) => expr.evaluate(todo!()).map(BasicValueEnum::from),
+impl Expression {
+    fn evaluate<'a>(&self, ctx: &ExpressionContext<'a, '_>) -> Option<BasicValueEnum<'a>> {
+        match self {
+            Expression::Int(expr) => expr.evaluate(ctx).map(BasicValueEnum::from),
+            Expression::Pointer(expr) => expr.evaluate(ctx).map(BasicValueEnum::from),
 
             Expression::Unreachable => {
-                builder.build_unreachable().unwrap();
+                ctx.builder.build_unreachable().unwrap();
                 None
             }
         }
@@ -87,20 +87,15 @@ struct FunctionCall {
 }
 
 impl IntExpression {
-    fn evaluate<'a>(
-        &'a self,
-        context: &'a Context,
-        builder: &'a Builder,
-        func: Option<&'a FunctionValue>,
-        function_tracker: &'a HashMap<String, FunctionValue<'a>>,
-    ) -> Option<IntValue<'a>> {
+    fn evaluate<'a>(&self, ctx: &ExpressionContext<'a, '_>) -> Option<IntValue<'a>> {
         match self {
             IntExpression::Imm { value, sign_extend } => {
-                Some(context.i64_type().const_int(*value, *sign_extend))
+                Some(ctx.context.i64_type().const_int(*value, *sign_extend))
             }
 
             IntExpression::Param(i) => Some(
-                func.expect("Parameters may only be used in function bodys")
+                ctx.func
+                    .expect("Parameters may only be used in function bodys")
                     .get_nth_param(*i)
                     .expect("Frontend only generates valid parameter indices")
                     .as_basic_value_enum()
@@ -111,16 +106,12 @@ impl IntExpression {
                 let params: Vec<_> = call
                     .params
                     .iter()
-                    .filter_map(|param| {
-                        param
-                            .evaluate(context, builder, func, function_tracker)
-                            .map(BasicMetadataValueEnum::from)
-                    })
+                    .filter_map(|param| param.evaluate(ctx).map(BasicMetadataValueEnum::from))
                     .collect();
 
                 Some(
-                    builder
-                        .build_call(function_tracker[&call.func_name], &params, "call")
+                    ctx.builder
+                        .build_call(ctx.function_tracker[&call.func_name], &params, "call")
                         .expect("Call to function doesn't fail")
                         .try_as_basic_value()
                         .expect_basic("Integer function returns integer")
@@ -129,50 +120,51 @@ impl IntExpression {
             }
 
             IntExpression::Add(lhs, rhs) => {
-                let lhs = lhs.evaluate(context, builder, func, function_tracker)?;
-                let rhs = rhs.evaluate(context, builder, func, function_tracker)?;
-                Some(builder.build_int_add(lhs, rhs, "add").unwrap())
+                let lhs = lhs.evaluate(ctx)?;
+                let rhs = rhs.evaluate(ctx)?;
+                Some(ctx.builder.build_int_add(lhs, rhs, "add").unwrap())
             }
 
             IntExpression::Sub(lhs, rhs) => {
-                let lhs = lhs.evaluate(context, builder, func, function_tracker)?;
-                let rhs = rhs.evaluate(context, builder, func, function_tracker)?;
-                Some(builder.build_int_sub(lhs, rhs, "sub").unwrap())
+                let lhs = lhs.evaluate(ctx)?;
+                let rhs = rhs.evaluate(ctx)?;
+                Some(ctx.builder.build_int_sub(lhs, rhs, "sub").unwrap())
             }
 
             IntExpression::Mul(lhs, rhs) => {
-                let lhs = lhs.evaluate(context, builder, func, function_tracker)?;
-                let rhs = rhs.evaluate(context, builder, func, function_tracker)?;
-                Some(builder.build_int_mul(lhs, rhs, "mul").unwrap())
+                let lhs = lhs.evaluate(ctx)?;
+                let rhs = rhs.evaluate(ctx)?;
+                Some(ctx.builder.build_int_mul(lhs, rhs, "mul").unwrap())
             }
 
             IntExpression::Div(lhs, rhs) => {
-                let lhs = lhs.evaluate(context, builder, func, function_tracker)?;
-                let rhs = rhs.evaluate(context, builder, func, function_tracker)?;
-                Some(builder.build_int_unsigned_div(lhs, rhs, "div").unwrap())
+                let lhs = lhs.evaluate(ctx)?;
+                let rhs = rhs.evaluate(ctx)?;
+                Some(ctx.builder.build_int_unsigned_div(lhs, rhs, "div").unwrap())
             }
 
             IntExpression::Rem(lhs, rhs) => {
-                let lhs = lhs.evaluate(context, builder, func, function_tracker)?;
-                let rhs = rhs.evaluate(context, builder, func, function_tracker)?;
-                Some(builder.build_int_signed_rem(lhs, rhs, "rem").unwrap())
+                let lhs = lhs.evaluate(ctx)?;
+                let rhs = rhs.evaluate(ctx)?;
+                Some(ctx.builder.build_int_signed_rem(lhs, rhs, "rem").unwrap())
             }
 
             IntExpression::Block(stmts, expr) => {
                 for stmt in stmts {
-                    stmt.build(context, builder, func, function_tracker);
+                    stmt.build(ctx);
                 }
 
-                expr.evaluate(context, builder, func, function_tracker)
+                expr.evaluate(ctx)
             }
         }
     }
 }
 
 impl PointerExpression {
-    fn evaluate<'a>(&'a self, module: &'a Module) -> Option<PointerValue<'a>> {
+    fn evaluate<'a>(&self, ctx: &ExpressionContext<'a, '_>) -> Option<PointerValue<'a>> {
         match self {
-            PointerExpression::Global(name) => module
+            PointerExpression::Global(name) => ctx
+                .module
                 .get_global(name)
                 .unwrap()
                 .as_basic_value_enum()
@@ -191,35 +183,29 @@ fn term(builder: &Builder) -> bool {
 }
 
 impl Statement {
-    fn build<'a>(
-        &'a self,
-        context: &'a Context,
-        builder: &'a Builder,
-        func: Option<&'a FunctionValue>,
-        function_tracker: &'a HashMap<String, FunctionValue<'a>>,
-    ) {
-        if term(builder) {
+    fn build<'a>(&self, ctx: &ExpressionContext<'a, '_>) {
+        if term(&ctx.builder) {
             return;
         }
 
         match self {
             Statement::Standalone(expr) => {
-                expr.evaluate(context, builder, func, function_tracker);
+                expr.evaluate(ctx);
             }
 
             Statement::Block(stmts) => {
                 for stmt in stmts {
-                    stmt.build(context, builder, func, function_tracker);
+                    stmt.build(ctx);
                 }
             }
 
             Statement::Return(expr) => {
-                let Some(ret) = expr.evaluate(context, builder, func, function_tracker) else {
-                    builder.build_unreachable().unwrap();
+                let Some(ret) = expr.evaluate(ctx) else {
+                    ctx.builder.build_unreachable().unwrap();
                     return;
                 };
 
-                builder.build_return(Some(&ret)).unwrap();
+                ctx.builder.build_return(Some(&ret)).unwrap();
             }
 
             Statement::If {
@@ -228,44 +214,44 @@ impl Statement {
                 else_br,
                 finally,
             } => {
-                let func = func.expect("If can only be used in a function");
-                let _then = context.append_basic_block(*func, "if.then");
-                let _else = context.append_basic_block(*func, "if.else");
-                let _merge = context.append_basic_block(*func, "if.merge");
+                let func = ctx.func.expect("If can only be used in a function");
+                let _then = ctx.context.append_basic_block(func, "if.then");
+                let _else = ctx.context.append_basic_block(func, "if.else");
+                let _merge = ctx.context.append_basic_block(func, "if.merge");
 
-                let Some(expr) = condition.evaluate(context, builder, Some(func), function_tracker)
-                else {
+                let Some(expr) = condition.evaluate(ctx) else {
                     return;
                 };
-                let comp = builder
+                let comp = ctx
+                    .builder
                     .build_int_compare(
                         IntPredicate::NE,
                         expr,
-                        context.i64_type().const_zero(),
+                        ctx.context.i64_type().const_zero(),
                         "if.comp",
                     )
                     .unwrap();
 
-                builder
+                ctx.builder
                     .build_conditional_branch(comp, _then, _else)
                     .unwrap();
 
                 for (bb, stmts) in [(_then, then_br), (_else, else_br)] {
-                    builder.position_at_end(bb);
+                    ctx.builder.position_at_end(bb);
 
                     for stmt in stmts {
-                        stmt.build(context, builder, Some(func), function_tracker);
+                        stmt.build(ctx);
                     }
 
-                    if !term(builder) {
-                        builder.build_unconditional_branch(_merge).unwrap();
+                    if !term(&ctx.builder) {
+                        ctx.builder.build_unconditional_branch(_merge).unwrap();
                     }
                 }
 
-                builder.position_at_end(_merge);
+                ctx.builder.position_at_end(_merge);
 
                 for stmt in finally {
-                    stmt.build(context, builder, Some(func), function_tracker);
+                    stmt.build(ctx);
                 }
             }
 
@@ -274,35 +260,33 @@ impl Statement {
                 body,
                 finally,
             } => {
-                let func = func.expect("While can only be used in a function");
+                let func = ctx.func.expect("While can only be used in a function");
 
-                let _header = context.append_basic_block(*func, "while.header");
-                let _body = context.append_basic_block(*func, "while.body");
-                let _finally = context.append_basic_block(*func, "while.finally");
+                let _header = ctx.context.append_basic_block(func, "while.header");
+                let _body = ctx.context.append_basic_block(func, "while.body");
+                let _finally = ctx.context.append_basic_block(func, "while.finally");
 
-                builder.build_unconditional_branch(_header).unwrap();
-                builder.position_at_end(_header);
+                ctx.builder.build_unconditional_branch(_header).unwrap();
+                ctx.builder.position_at_end(_header);
 
-                let Some(condition) =
-                    condition.evaluate(context, builder, Some(func), function_tracker)
-                else {
+                let Some(condition) = condition.evaluate(ctx) else {
                     return;
                 };
 
-                builder
+                ctx.builder
                     .build_conditional_branch(condition, _body, _finally)
                     .unwrap();
 
-                builder.position_at_end(_body);
+                ctx.builder.position_at_end(_body);
 
                 for stmt in body {
-                    stmt.build(context, builder, Some(func), function_tracker);
+                    stmt.build(ctx);
                 }
 
-                builder.position_at_end(_finally);
+                ctx.builder.position_at_end(_finally);
 
                 for stmt in finally {
-                    stmt.build(context, builder, Some(func), function_tracker);
+                    stmt.build(ctx);
                 }
             }
         }
@@ -323,6 +307,7 @@ struct FunctionDeclaration {
 enum Toplevel {
     FunctionDefinition(FunctionDefinition),
     FunctionDeclaration(FunctionDeclaration),
+    GlobalDefinition { name: String, value: Vec<u8> },
 }
 
 fn fn_type_from_signature<'a>(
@@ -336,7 +321,36 @@ fn fn_type_from_signature<'a>(
 }
 
 fn mir() -> Vec<Toplevel> {
+    let some_message = b"hello".to_vec();
+
     vec![
+        Toplevel::FunctionDefinition(FunctionDefinition {
+            decl: FunctionDeclaration {
+                name: "function_with_global".into(),
+                params: vec![],
+                return_type: "int".into(),
+            },
+            body: Statement::Return(Expression::Int(IntExpression::Call(FunctionCall {
+                func_name: "c_func".into(),
+                params: vec![
+                    Expression::Pointer(PointerExpression::Global("my_string".into())).into(),
+                    Expression::Int(IntExpression::Imm {
+                        value: some_message.len() as _,
+                        sign_extend: false,
+                    })
+                    .into(),
+                ],
+            }))),
+        }),
+        Toplevel::GlobalDefinition {
+            name: "my_string".into(),
+            value: some_message,
+        },
+        Toplevel::FunctionDeclaration(FunctionDeclaration {
+            name: "c_func".into(),
+            params: vec!["ptr".into(), "int".into()],
+            return_type: "int".into(),
+        }),
         Toplevel::FunctionDefinition(FunctionDefinition {
             decl: FunctionDeclaration {
                 name: "a".into(),
@@ -469,9 +483,15 @@ fn main() {
         .unwrap();
 
     let mut type_map = HashMap::new();
+
     type_map.insert(
         "int".to_string(),
         BasicTypeEnum::IntType(context.i64_type()),
+    );
+
+    type_map.insert(
+        "ptr".to_string(),
+        BasicTypeEnum::PointerType(context.ptr_type(AddressSpace::default())),
     );
 
     module.set_triple(&target_triple);
@@ -489,6 +509,9 @@ fn main() {
                 let func = module.add_function(&decl.name, ty, None);
                 function_tracker.insert(decl.name.clone(), func);
             }
+            Toplevel::GlobalDefinition { name, value } => {
+                module.add_global(context.i8_type().array_type(value.len() as _), None, name);
+            }
         }
     }
 
@@ -497,11 +520,30 @@ fn main() {
         match toplevel {
             Toplevel::FunctionDefinition(def) => {
                 let func = function_tracker[&def.decl.name];
-                let bb = context.append_basic_block(func, "entry");
-                builder.position_at_end(bb);
+                let entry = context.append_basic_block(func, "entry");
+                builder.position_at_end(entry);
 
-                def.body
-                    .build(&context, &builder, Some(&func), &function_tracker);
+                let ctx = ExpressionContext {
+                    context: &context,
+                    module: &module,
+                    builder: &builder,
+                    func: Some(func),
+                    function_tracker: &function_tracker,
+                };
+
+                def.body.build(&ctx);
+            }
+            Toplevel::GlobalDefinition { name, value } => {
+                let initializer = context.i8_type().const_array(
+                    &value
+                        .iter()
+                        .map(|num| context.i8_type().const_int(*num as _, false))
+                        .collect::<Vec<_>>(),
+                );
+
+                let global = module.get_global(name).unwrap();
+                global.set_initializer(&initializer);
+                global.set_constant(true);
             }
             _ => {}
         }
@@ -510,14 +552,22 @@ fn main() {
     module.verify().unwrap();
     println!("{}", module.print_to_string().to_string());
 
+    module
+        .run_passes("default<O2>", &target_machine, PassBuilderOptions::create())
+        .unwrap();
+
     target_machine
         .write_to_file(&module, FileType::Object, Path::new("main.o"))
         .unwrap();
 
-    Command::new("clang")
+    let exit_status = Command::new("clang")
         .args(["main.c", "main.o", "-o", "main"])
         .status()
         .unwrap();
+
+    if !exit_status.success() {
+        return;
+    }
 
     Command::new("./main").status().unwrap();
 }
