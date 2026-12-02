@@ -168,9 +168,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "llvm-sys"
-version = "231.0.2"
+version = "211.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77d743201f766af6ecdd95a2e6dbb295af7f72848098e3828fee8853da034c15"
+checksum = "698d0e7550edfb54f993102b459e5e7339e1b74eeff48c523589eec9d30d3bd4"
 dependencies = [
  "anyhow",
  "cc",
