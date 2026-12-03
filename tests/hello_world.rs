@@ -1,3 +1,4 @@
+use codegen::std_ops::{call, global};
 use codegen::*;
 use inkwell::context::Context;
 use std::os::windows::process::ExitStatusExt;
@@ -29,16 +30,18 @@ pub fn hello_world() {
             Toplevel::Global {
                 name: "format_string".to_string(),
                 value: "Hello, World!\n\0".as_bytes().into(),
+                immutable: true,
             },
             Toplevel::Function {
                 name: "main".to_string(),
                 variadic: false,
                 params: vec![],
                 return_type: "int".to_string(),
-                body: Statement::Return(Expression::Call(FunctionCall {
-                    func_name: "printf".to_string(),
-                    params: vec![Expression::GlobalPointer("format_string".into()).into()],
-                }))
+                body: call(
+                    "printf".to_string(),
+                    vec![global("format_string".to_string()).into()],
+                )
+                .boxed()
                 .into(),
             },
         ],

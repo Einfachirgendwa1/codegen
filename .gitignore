@@ -1,4 +1,4 @@
 /target
-/main.exe
-/main.exe.o
-/test_output/
+*.exe
+*.o
+#/test_output/

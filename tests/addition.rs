@@ -1,4 +1,5 @@
-use codegen::{CompilationContext, Expression, Statement, Toplevel, executable};
+use codegen::std_ops::imm;
+use codegen::{CompilationContext, Toplevel, executable};
 use inkwell::context::Context;
 use std::os::windows::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
@@ -18,7 +19,7 @@ pub fn addition() {
         variadic: false,
         params: vec![],
         return_type: "int".to_string(),
-        body: Statement::Return(Expression::imm(a).int_add(Expression::imm(b))).into(),
+        body: imm(a).int_add(imm(b)).ret().boxed().into(),
     };
 
     compilation.create_module(&context, "main".into(), vec![main_function]);
