@@ -1,6 +1,8 @@
 //! TODO: This file should be agnostic to any predefined types/functions.
 //! TODO: They should really be injected somewhere else.
 
+pub mod std_ops;
+
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
@@ -9,104 +11,104 @@ use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
 use inkwell::types::{BasicType, BasicTypeEnum, FunctionType};
-use inkwell::values::{
-    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
-};
-use inkwell::{AddressSpace, IntPredicate, OptimizationLevel};
+use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue};
+use inkwell::{AddressSpace, OptimizationLevel};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::rc::Rc;
 
-#[derive(Debug)]
-pub enum IntExpression {
-    Imm { value: u64, sign_extend: bool },
-    Param(u32),
-    Call(FunctionCall),
-    Add(Rc<IntExpression>, Rc<IntExpression>),
-    Sub(Rc<IntExpression>, Rc<IntExpression>),
-    Mul(Rc<IntExpression>, Rc<IntExpression>),
-    Div(Rc<IntExpression>, Rc<IntExpression>),
-    Rem(Rc<IntExpression>, Rc<IntExpression>),
-    Block(Vec<Statement>, Rc<IntExpression>),
+#[cfg(windows)]
+const EXECUTABLE_EXTENSION: &str = "exe";
+
+#[cfg(not(windows))]
+const EXECUTABLE_EXTENSION: &str = "";
+
+pub fn executable(exe_path: &[&str]) -> PathBuf {
+    let mut path = PathBuf::new();
+
+    for elem in exe_path {
+        path.push(elem);
+    }
+
+    path.set_extension(EXECUTABLE_EXTENSION);
+
+    path
 }
 
-#[derive(Debug)]
-pub enum PointerExpression {
-    Global(String),
-}
-
-#[derive(Debug)]
 pub enum Expression {
+    /// Similar to Rusts `!` (Never) Type. Causes undefined behavior when reached.
     Unreachable,
-    Int(IntExpression),
-    Pointer(PointerExpression),
+
+    /// Allows you to define arbitrary LLVM Expressions. This is what functions like
+    /// `Expression::int_add` generate. See [`std_ops`] for examples.
+    Raw(Box<dyn for<'ctx> Fn(&ExpressionContext<'ctx, '_>) -> Option<BasicValueEnum<'ctx>>>),
+
+    ImmInt {
+        value: u64,
+        sign_extend: bool,
+    },
+    Call(FunctionCall),
+    Param(u32),
+    Block(Vec<Statement>, Box<Expression>),
+    GlobalPointer(String),
+    DerefPointer {
+        pointer: Box<Expression>,
+        ty: String,
+    },
 }
 
-#[derive(Debug)]
+impl Expression {
+    pub fn imm(value: u64) -> Self {
+        Expression::ImmInt {
+            value,
+            sign_extend: false,
+        }
+    }
+}
+
 pub enum Statement {
+    Raw(Box<dyn Fn(&ExpressionContext)>),
+    Call(FunctionCall),
     Standalone(Expression),
     Return(Expression),
     Block(Vec<Statement>),
     While {
-        condition: IntExpression,
+        condition: Rc<Expression>,
         body: Vec<Statement>,
         finally: Vec<Statement>,
     },
     If {
-        condition: IntExpression,
-        then_br: Vec<Statement>,
-        else_br: Vec<Statement>,
-        finally: Vec<Statement>,
+        condition: Rc<Expression>,
+        then_br: Box<Statement>,
+        else_br: Box<Statement>,
+        finally: Box<Statement>,
     },
 }
 
-struct ExpressionContext<'a, 'b> {
-    context: &'a Context,
-    module: &'b Module<'a>,
-    builder: &'b Builder<'a>,
-    func: Option<FunctionValue<'a>>,
-    function_tracker: &'b HashMap<String, FunctionValue<'a>>,
+pub struct ExpressionContext<'ctx, 'b> {
+    context: &'ctx Context,
+    module: &'b Module<'ctx>,
+    builder: &'b Builder<'ctx>,
+    func: Option<FunctionValue<'ctx>>,
+    function_tracker: &'b HashMap<String, FunctionValue<'ctx>>,
+    type_map: &'b HashMap<String, BasicTypeEnum<'ctx>>,
 }
 
 impl Expression {
     fn evaluate<'a>(&self, ctx: &ExpressionContext<'a, '_>) -> Option<BasicValueEnum<'a>> {
         match self {
-            Expression::Int(expr) => expr.evaluate(ctx).map(BasicValueEnum::from),
-            Expression::Pointer(expr) => expr.evaluate(ctx).map(BasicValueEnum::from),
+            Expression::Raw(raw) => raw(&ctx),
 
-            Expression::Unreachable => {
-                ctx.builder.build_unreachable().unwrap();
-                None
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct FunctionCall {
-    func_name: String,
-    params: Vec<Rc<Expression>>,
-}
-
-impl IntExpression {
-    fn evaluate<'a>(&self, ctx: &ExpressionContext<'a, '_>) -> Option<IntValue<'a>> {
-        match self {
-            IntExpression::Imm { value, sign_extend } => {
-                Some(ctx.context.i64_type().const_int(*value, *sign_extend))
-            }
-
-            IntExpression::Param(i) => Some(
-                ctx.func
-                    .expect("Parameters may only be used in function bodys")
-                    .get_nth_param(*i)
-                    .expect("Frontend only generates valid parameter indices")
-                    .as_basic_value_enum()
-                    .into_int_value(),
+            Expression::ImmInt { value, sign_extend } => Some(
+                ctx.context
+                    .i64_type()
+                    .const_int(*value, *sign_extend)
+                    .into(),
             ),
 
-            IntExpression::Call(call) => {
+            Expression::Call(call) => {
                 let params: Vec<_> = call
                     .params
                     .iter()
@@ -118,64 +120,54 @@ impl IntExpression {
                         .build_call(ctx.function_tracker[&call.func_name], &params, "call")
                         .expect("Call to function doesn't fail")
                         .try_as_basic_value()
-                        .expect_basic("Integer function returns integer")
-                        .into_int_value(),
+                        .expect_basic("Function returns basic value"),
                 )
             }
 
-            IntExpression::Add(lhs, rhs) => {
-                let lhs = lhs.evaluate(ctx)?;
-                let rhs = rhs.evaluate(ctx)?;
-                Some(ctx.builder.build_int_add(lhs, rhs, "add").unwrap())
-            }
+            Expression::Param(nth) => Some(
+                ctx.func
+                    .expect("Parameters may only be used in function bodys")
+                    .get_nth_param(*nth)
+                    .expect("Frontend only generates valid parameter indices")
+                    .as_basic_value_enum(),
+            ),
 
-            IntExpression::Sub(lhs, rhs) => {
-                let lhs = lhs.evaluate(ctx)?;
-                let rhs = rhs.evaluate(ctx)?;
-                Some(ctx.builder.build_int_sub(lhs, rhs, "sub").unwrap())
-            }
-
-            IntExpression::Mul(lhs, rhs) => {
-                let lhs = lhs.evaluate(ctx)?;
-                let rhs = rhs.evaluate(ctx)?;
-                Some(ctx.builder.build_int_mul(lhs, rhs, "mul").unwrap())
-            }
-
-            IntExpression::Div(lhs, rhs) => {
-                let lhs = lhs.evaluate(ctx)?;
-                let rhs = rhs.evaluate(ctx)?;
-                Some(ctx.builder.build_int_unsigned_div(lhs, rhs, "div").unwrap())
-            }
-
-            IntExpression::Rem(lhs, rhs) => {
-                let lhs = lhs.evaluate(ctx)?;
-                let rhs = rhs.evaluate(ctx)?;
-                Some(ctx.builder.build_int_signed_rem(lhs, rhs, "rem").unwrap())
-            }
-
-            IntExpression::Block(stmts, expr) => {
+            Expression::Block(stmts, finally) => {
                 for stmt in stmts {
                     stmt.build(ctx);
                 }
 
-                expr.evaluate(ctx)
+                finally.evaluate(ctx)
+            }
+
+            Expression::GlobalPointer(name) => ctx
+                .module
+                .get_global(name)
+                .unwrap()
+                .as_basic_value_enum()
+                .into(),
+
+            Expression::DerefPointer { pointer, ty } => {
+                let ptr = pointer.evaluate(ctx).unwrap().into_pointer_value();
+                let basic_type = ctx.type_map[ty];
+
+                ctx.builder
+                    .build_load(basic_type, ptr, "load")
+                    .unwrap()
+                    .into()
+            }
+
+            Expression::Unreachable => {
+                ctx.builder.build_unreachable().unwrap();
+                None
             }
         }
     }
 }
 
-impl PointerExpression {
-    fn evaluate<'a>(&self, ctx: &ExpressionContext<'a, '_>) -> Option<PointerValue<'a>> {
-        match self {
-            PointerExpression::Global(name) => ctx
-                .module
-                .get_global(name)
-                .unwrap()
-                .as_basic_value_enum()
-                .into_pointer_value()
-                .into(),
-        }
-    }
+pub struct FunctionCall {
+    func_name: String,
+    params: Vec<Rc<Expression>>,
 }
 
 fn term(builder: &Builder) -> bool {
@@ -193,6 +185,19 @@ impl Statement {
         }
 
         match self {
+            Statement::Raw(f) => f(ctx),
+
+            Statement::Call(call) => {
+                let params: Vec<_> = call
+                    .params
+                    .iter()
+                    .filter_map(|param| param.evaluate(ctx).map(BasicMetadataValueEnum::from))
+                    .collect();
+
+                let callee = ctx.function_tracker[&call.func_name];
+                ctx.builder.build_call(callee, &params, "call").unwrap();
+            }
+
             Statement::Standalone(expr) => {
                 expr.evaluate(ctx);
             }
@@ -223,29 +228,18 @@ impl Statement {
                 let _else = ctx.context.append_basic_block(func, "if.else");
                 let _merge = ctx.context.append_basic_block(func, "if.merge");
 
-                let Some(expr) = condition.evaluate(ctx) else {
+                let Some(BasicValueEnum::IntValue(comp)) = condition.evaluate(ctx) else {
                     return;
                 };
-                let comp = ctx
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::NE,
-                        expr,
-                        ctx.context.i64_type().const_zero(),
-                        "if.comp",
-                    )
-                    .unwrap();
 
                 ctx.builder
                     .build_conditional_branch(comp, _then, _else)
                     .unwrap();
 
-                for (bb, stmts) in [(_then, then_br), (_else, else_br)] {
+                for (bb, stmt) in [(_then, then_br), (_else, else_br)] {
                     ctx.builder.position_at_end(bb);
 
-                    for stmt in stmts {
-                        stmt.build(ctx);
-                    }
+                    stmt.build(ctx);
 
                     if !term(&ctx.builder) {
                         ctx.builder.build_unconditional_branch(_merge).unwrap();
@@ -254,9 +248,7 @@ impl Statement {
 
                 ctx.builder.position_at_end(_merge);
 
-                for stmt in finally {
-                    stmt.build(ctx);
-                }
+                finally.build(ctx);
             }
 
             Statement::While {
@@ -273,7 +265,7 @@ impl Statement {
                 ctx.builder.build_unconditional_branch(_header).unwrap();
                 ctx.builder.position_at_end(_header);
 
-                let Some(condition) = condition.evaluate(ctx) else {
+                let Some(BasicValueEnum::IntValue(condition)) = condition.evaluate(ctx) else {
                     return;
                 };
 
@@ -297,31 +289,29 @@ impl Statement {
     }
 }
 
-pub struct FunctionDefinition {
-    pub decl: FunctionDeclaration,
-    pub body: Statement,
-}
-
-pub struct FunctionDeclaration {
-    pub name: String,
-    pub params: Vec<String>,
-    pub return_type: String,
-}
-
 pub enum Toplevel {
-    FunctionDefinition(FunctionDefinition),
-    FunctionDeclaration(FunctionDeclaration),
-    GlobalDefinition { name: String, value: Vec<u8> },
+    Function {
+        name: String,
+        variadic: bool,
+        params: Vec<String>,
+        return_type: String,
+        body: Option<Statement>,
+    },
+    Global {
+        name: String,
+        value: Vec<u8>,
+    },
 }
 
 fn fn_type_from_signature<'a>(
     params: &[String],
+    variadic: bool,
     return_type: &str,
     type_set: &HashMap<String, BasicTypeEnum<'a>>,
 ) -> FunctionType<'a> {
     let params: Vec<_> = params.iter().map(|param| type_set[param].into()).collect();
 
-    type_set[return_type].fn_type(&params, false)
+    type_set[return_type].fn_type(&params, variadic)
 }
 
 impl<'a> CompilationContext<'a> {
@@ -387,13 +377,18 @@ impl<'a> CompilationContext<'a> {
         // Declare
         for toplevel in &mir {
             match toplevel {
-                Toplevel::FunctionDefinition(FunctionDefinition { decl, .. })
-                | Toplevel::FunctionDeclaration(decl) => {
-                    let ty = fn_type_from_signature(&decl.params, &decl.return_type, &type_map);
-                    let func = module.add_function(&decl.name, ty, None);
-                    function_tracker.insert(decl.name.clone(), func);
+                Toplevel::Function {
+                    name,
+                    variadic,
+                    params,
+                    return_type,
+                    ..
+                } => {
+                    let ty = fn_type_from_signature(&params, *variadic, &return_type, &type_map);
+                    let func = module.add_function(&name, ty, None);
+                    function_tracker.insert(name.clone(), func);
                 }
-                Toplevel::GlobalDefinition { name, value } => {
+                Toplevel::Global { name, value } => {
                     module.add_global(context.i8_type().array_type(value.len() as _), None, name);
                 }
             }
@@ -402,8 +397,12 @@ impl<'a> CompilationContext<'a> {
         // Define
         for toplevel in &mir {
             match toplevel {
-                Toplevel::FunctionDefinition(def) => {
-                    let func = function_tracker[&def.decl.name];
+                Toplevel::Function {
+                    name,
+                    body: Some(body),
+                    ..
+                } => {
+                    let func = function_tracker[name];
                     let entry = context.append_basic_block(func, "entry");
                     self.builder.position_at_end(entry);
 
@@ -412,12 +411,14 @@ impl<'a> CompilationContext<'a> {
                         module: &module,
                         builder: &self.builder,
                         func: Some(func),
+                        type_map: &type_map,
                         function_tracker: &function_tracker,
                     };
 
-                    def.body.build(&ctx);
+                    body.build(&ctx);
                 }
-                Toplevel::GlobalDefinition { name, value } => {
+
+                Toplevel::Global { name, value } => {
                     let initializer = context.i8_type().const_array(
                         &value
                             .iter()
@@ -429,11 +430,17 @@ impl<'a> CompilationContext<'a> {
                     global.set_initializer(&initializer);
                     global.set_constant(true);
                 }
+
                 _ => {}
             }
         }
 
-        module.verify().unwrap();
+        if let Err(err) = module.verify() {
+            eprintln!("==== MODULE \"{name}\" ====");
+            module.print_to_stderr();
+            eprintln!("==== MODULE END ====");
+            panic!("Failed to verify module: {err}");
+        }
 
         module
             .run_passes(
@@ -446,7 +453,7 @@ impl<'a> CompilationContext<'a> {
         self.modules.push(module);
     }
 
-    pub fn link_all(&self) -> Option<Module<'a>> {
+    pub fn link_all_modules(&self) -> Option<Module<'a>> {
         self.modules.iter().fold(None, |acc, module| match acc {
             None => Some(module.clone()),
             Some(acc) => {
@@ -456,20 +463,22 @@ impl<'a> CompilationContext<'a> {
         })
     }
 
-    pub fn make_executable(
+    pub fn run_c_compiler<T: AsRef<OsStr>>(
         &self,
         module: Module,
-        program_name: String,
-        clang_params: &[&dyn AsRef<OsStr>],
+        program_name: PathBuf,
+        compiler: T,
+        params: &[&dyn AsRef<OsStr>],
     ) -> ExitStatus {
-        let object_file = format!("{program_name}.o");
+        let mut object_file = program_name.clone();
+        object_file.set_extension("o");
 
         self.target_machine
             .write_to_file(&module, FileType::Object, Path::new(&object_file))
             .unwrap();
 
-        Command::new("clang")
-            .args(clang_params)
+        Command::new(compiler)
+            .args(params)
             .arg(&object_file)
             .arg("-o")
             .arg(&program_name)
@@ -480,16 +489,13 @@ impl<'a> CompilationContext<'a> {
 
 #[cfg(test)]
 mod test {
-    use crate::{
-        CompilationContext, Expression, FunctionCall, FunctionDeclaration, FunctionDefinition,
-        IntExpression, PointerExpression, Statement, Toplevel,
-    };
+    use crate::{CompilationContext, Expression, FunctionCall, Statement, Toplevel, executable};
     use inkwell::context::Context;
     use std::os::windows::process::ExitStatusExt;
-    use std::process::{Command, ExitStatus};
+    use std::process::{Command, ExitStatus, Output};
 
     #[test]
-    pub fn main_test() {
+    pub fn hello_world() {
         let context = Context::create();
         let mut compilation = CompilationContext::create(&context, "default<O2>".into());
 
@@ -497,45 +503,174 @@ mod test {
             &context,
             "main".into(),
             vec![
-                Toplevel::FunctionDeclaration(FunctionDeclaration {
+                Toplevel::Function {
                     name: "printf".to_string(),
+                    variadic: true,
                     params: vec!["ptr".to_string()],
                     return_type: "int".to_string(),
-                }),
-                Toplevel::GlobalDefinition {
+                    body: None,
+                },
+                Toplevel::Global {
                     name: "format_string".to_string(),
                     value: "Hello, World!\n\0".as_bytes().into(),
                 },
-                Toplevel::FunctionDefinition(FunctionDefinition {
-                    decl: FunctionDeclaration {
-                        name: "main".to_string(),
-                        params: vec![],
-                        return_type: "int".to_string(),
-                    },
-                    body: Statement::Return(Expression::Int(IntExpression::Call(FunctionCall {
+                Toplevel::Function {
+                    name: "main".to_string(),
+                    variadic: false,
+                    params: vec![],
+                    return_type: "int".to_string(),
+                    body: Statement::Return(Expression::Call(FunctionCall {
                         func_name: "printf".to_string(),
-                        params: vec![
-                            Expression::Pointer(PointerExpression::Global("format_string".into()))
-                                .into(),
-                        ],
-                    }))),
-                }),
+                        params: vec![Expression::GlobalPointer("format_string".into()).into()],
+                    }))
+                    .into(),
+                },
             ],
         );
 
-        let main = compilation.link_all().unwrap();
+        let main = compilation.link_all_modules().unwrap();
+
+        let path = executable(&["test_output", "hello_world"]);
         let success = compilation
-            .make_executable(main, "main.exe".into(), &[])
+            .run_c_compiler(main, path.clone(), "clang", &[])
             .success();
 
         assert!(success);
 
-        let output = Command::new("./main.exe").output().unwrap();
+        let output = Command::new(path).output().unwrap();
 
         assert_eq!(output.status, ExitStatus::from_raw(14));
         assert!(output.stderr.is_empty());
 
         let ex = b"Hello, World!";
-        assert!(output.stdout.windows(ex.len()).any(|x| x == ex));
+        assert!(output_contains(output, ex));
+    }
+
+    fn output_contains(output: Output, ex: &[u8]) -> bool {
+        output.stdout.windows(ex.len()).any(|x| x == ex)
+    }
+
+    #[test]
+    pub fn addition() {
+        let a = 10;
+        let b = 20;
+
+        let expected = a + b;
+
+        let context = Context::create();
+        let mut compilation = CompilationContext::create(&context, "default<O2>".into());
+
+        let main_function = Toplevel::Function {
+            name: "main".to_string(),
+            variadic: false,
+            params: vec![],
+            return_type: "int".to_string(),
+            body: Statement::Return(Expression::imm(a).int_add(Expression::imm(b))).into(),
+        };
+
+        compilation.create_module(&context, "main".into(), vec![main_function]);
+
+        let main_module = compilation.link_all_modules().unwrap();
+
+        let path = executable(&["test_output", "addition"]);
+        let success = compilation
+            .run_c_compiler(main_module, path.clone(), "clang", &[])
+            .success();
+
+        assert!(success);
+
+        let output = Command::new(path).status().unwrap();
+        assert_eq!(output, ExitStatus::from_raw(expected as u32));
+    }
+
+    #[test]
+    pub fn c_api() {
+        let message = "Hello from the command line!";
+
+        let context = Context::create();
+        let mut compilation = CompilationContext::create(&context, "default<O2>".into());
+
+        let printf = Toplevel::Function {
+            name: "printf".to_string(),
+            variadic: true,
+            params: vec!["ptr".to_string()],
+            return_type: "int".to_string(),
+            body: None,
+        };
+
+        let too_few_params = Toplevel::Global {
+            name: "too_few_params".to_string(),
+            value: b"Too few parameters (expected at least 1, found %d)!\n\0".into(),
+        };
+
+        let format_string = Toplevel::Global {
+            name: "format_string".to_string(),
+            value: b"%s\n\0".into(),
+        };
+
+        let main_function = Toplevel::Function {
+            name: "main".to_string(),
+            variadic: false,
+            params: vec!["int".to_string(), "ptr".to_string()],
+            return_type: "int".to_string(),
+            body: Statement::Block(vec![Statement::If {
+                condition: Expression::Param(0)
+                    .signed_less_than(Expression::imm(2))
+                    .into(),
+
+                then_br: Statement::Block(vec![
+                    Statement::Call(FunctionCall {
+                        func_name: "printf".to_string(),
+                        params: vec![
+                            Expression::GlobalPointer("too_few_params".to_string()).into(),
+                            Expression::Param(0).int_sub(Expression::imm(1)).into(),
+                        ],
+                    }),
+                    Statement::Return(Expression::imm(1)),
+                ])
+                .into(),
+                else_br: Statement::Block(vec![
+                    Statement::Call(FunctionCall {
+                        func_name: "printf".to_string(),
+                        params: vec![
+                            Expression::GlobalPointer("format_string".to_string()).into(),
+                            Expression::DerefPointer {
+                                pointer: Expression::Param(1)
+                                    .offset_pointer("ptr".to_string(), Expression::imm(1))
+                                    .into(),
+                                ty: "ptr".to_string(),
+                            }
+                            .into(),
+                        ],
+                    }),
+                    Statement::Return(Expression::imm(0)),
+                ])
+                .into(),
+
+                finally: Statement::Standalone(Expression::Unreachable).into(),
+            }])
+            .into(),
+        };
+
+        compilation.create_module(
+            &context,
+            "main".into(),
+            vec![printf, too_few_params, format_string, main_function],
+        );
+
+        let main_module = compilation.link_all_modules().unwrap();
+
+        let path = executable(&["test_output", "c_api"]);
+        let success = compilation
+            .run_c_compiler(main_module, path.clone(), "clang", &[])
+            .success();
+
+        assert!(success);
+
+        let output = Command::new(path).arg(&message).output().unwrap();
+
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert!(output_contains(output, message.as_bytes()));
     }
 }
